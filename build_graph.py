@@ -51,6 +51,9 @@ def main():
     lats = []           # node_id -> lat
     lons = []           # node_id -> lon
     adj = {}            # node_id -> {nbr: weight}
+    # 原始边的线路名：无向边 (min,max) -> 出现次数最多的线路名。
+    # 用于「跨线惩罚」——让寻路尽量在一条干线上走，少换线。
+    edge_line_raw = {}  # (min,max) -> {name: count}
 
 
     def get_node(lat, lon):
@@ -64,7 +67,7 @@ def main():
             adj[nid] = {}
         return nid
 
-    def add_edge(a, b):
+    def add_edge(a, b, line_name=None):
         if a == b:
             return
         w = haversine(lats[a], lons[a], lats[b], lons[b])
@@ -75,6 +78,13 @@ def main():
         if old is None or w < old:
             adj[a][b] = w
             adj[b][a] = w
+        if line_name:
+            ek = (a, b) if a < b else (b, a)
+            cnt = edge_line_raw.get(ek)
+            if cnt is None:
+                edge_line_raw[ek] = {line_name: 1}
+            else:
+                cnt[line_name] = cnt.get(line_name, 0) + 1
 
     # 只保留铁路正线（OSM fclass=rail）
     KEEP_FCLASS = {'rail'}
@@ -100,6 +110,7 @@ def main():
             geom = ft.get('geometry') or {}
             gtype = geom.get('type')
             coords = geom.get('coordinates') or []
+            line_name = (props.get('name') or '').strip() or None
             if gtype == 'LineString':
                 lines = [coords]
             elif gtype == 'MultiLineString':
@@ -117,7 +128,7 @@ def main():
                         continue
                     nid = get_node(lat, lon)
                     if prev is not None:
-                        add_edge(prev, nid)
+                        add_edge(prev, nid, line_name)
                     prev = nid
         print('  %s: %d 要素，累计节点 %d' % (os.path.basename(path), len(feats), len(lats)))
 
@@ -193,6 +204,8 @@ def main():
     out_adj = {n: {} for n in keep}
     # 骨架边 -> 中间几何点序列（用于还原真实线路形状）
     edge_geom = {}
+    # 骨架边 -> 所属线路名（该链上原始边出现次数最多的线路名）
+    edge_line = {}
     # 从每个保留节点沿链走到下一个保留节点，权重累加
     visited_edge = set()
     for start in keep:
@@ -203,6 +216,7 @@ def main():
             total = w0
             prev, cur = start, first
             chain = [first]
+            chain_edges = [ek]
             visited_edge.add(ek)
             guard = 0
             while cur not in keep:
@@ -221,6 +235,7 @@ def main():
                     break
                 ek2 = (min(cur, nxt), max(cur, nxt))
                 visited_edge.add(ek2)
+                chain_edges.append(ek2)
                 total += nbrs[nxt]
                 prev, cur = cur, nxt
                 chain.append(cur)
@@ -241,6 +256,15 @@ def main():
                     edge_geom[(a, b)] = chain
                 if (b, a) not in edge_geom:
                     edge_geom[(b, a)] = chain[::-1]
+                # 线路名：统计整条链上每条原始边的线路名，取出现最多的
+                name_cnt = {}
+                for e2 in chain_edges:
+                    for nm, c in (edge_line_raw.get(e2) or {}).items():
+                        name_cnt[nm] = name_cnt.get(nm, 0) + c
+                if name_cnt:
+                    best_nm = max(name_cnt, key=name_cnt.get)
+                    edge_line[(a, b)] = best_nm
+                    edge_line[(b, a)] = best_nm
             visited_edge.add((min(a, b), max(a, b)))
 
     # 上面用无向 visited_edge 去重，导致反向链常常缺失（反向遍历被跳过）。
@@ -249,8 +273,9 @@ def main():
         if (b, a) not in edge_geom:
             edge_geom[(b, a)] = ch[::-1]
 
-    print('精简后：节点 %d，边 %d，几何边 %d' % (
-        len(out_adj), sum(len(v) for v in out_adj.values()) // 2, len(edge_geom)))
+    print('精简后：节点 %d，边 %d，几何边 %d，有线路名 %d' % (
+        len(out_adj), sum(len(v) for v in out_adj.values()) // 2,
+        len(edge_geom), len(edge_line)))
 
     # ---------- 连通分量 ----------
     # 车站吸附时必须避开孤立小网（站内孤岛未与干线互通），
@@ -364,6 +389,7 @@ def main():
         'lats': lats, 'lons': lons,
         'adj': out_adj,
         'edge_geom': edge_geom,
+        'edge_line': edge_line,
         'station_nodes': station_nodes,
         'stations': stations_meta,
         'comp': comp,

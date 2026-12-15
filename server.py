@@ -12,6 +12,7 @@
   - 铁路线几何：next.laide.net.cn 的 OSM 铁路 geojson（本地构建为骨架图）
   - 车站坐标：查询时实时请求 12306 getStationAddress（stationCode = 电报码）
 """
+import concurrent.futures
 import heapq
 import json
 import math
@@ -33,6 +34,30 @@ STATION_URL = 'https://mobile.12306.cn/wxxcx/wechat/bigScreen/getStationAddress'
 UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148'
 
 # ---------------------------------------------------------------- 几何工具
+
+
+def normalize_line_name(name):
+    """把线路名归一化，让同一条线的不同写法归到同一个名字。
+
+    关键约束：**高速与普速是两条不同的线，绝不能合并**。
+        京广线 / 京广铁路          -> 京广        （普速）
+        京广高速线 / 京广高速铁路 / 京广高铁 -> 京广高速  （高铁）
+        沪昆线                     -> 沪昆
+        沪昆高速线 / 沪昆高铁       -> 沪昆高速
+
+    做法只剥离纯行政后缀「铁路 / 线」，再把口语的「高铁」统一成「高速」，
+    保留「高速 / 城际 / 客专」等语义，不改变线路的实际属性。
+    """
+    if not name:
+        return name
+    s = name.strip()
+    for suf in ('铁路', '线'):
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[: -len(suf)]
+    # 「高铁」是「高速」的口语写法（仅指高速铁路，不涉及普速）
+    if s.endswith('高铁') and not s.endswith('高速'):
+        s = s[:-2] + '高速'
+    return s or name
 
 
 def haversine(lat1, lon1, lat2, lon2):
@@ -195,6 +220,8 @@ class RailGraph:
         self.comp = g.get('comp', {})
         self.big_comp = g.get('big_comp', 0)
         self.edge_geom = g.get('edge_geom', {})
+        # 边 -> 所属线路名（建图时由 geojson 的 name 字段统计得到）
+        self.edge_line = g.get('edge_line', {})
         # 跨海轮渡段（建图时补入的边），用于在结果中标注
         self.ferry_edges = g.get('ferry_edges', [])
         self.ferry_set = set()
@@ -220,6 +247,12 @@ class RailGraph:
         nodes = list(self.adj.keys())
         pos = {n: i for i, n in enumerate(nodes)}
         self.node_ids = nodes                     # 索引 -> 节点 id
+        # 索引 -> 经纬度，避免寻路时反复 node_ids[i] 再索引 lats/lons
+        self.node_lats = [self.lats[n] for n in nodes]
+        self.node_lons = [self.lons[n] for n in nodes]
+        # 预计算弧度，避免寻路时重复 math.radians
+        self.node_lat_rad = [math.radians(x) for x in self.node_lats]
+        self.node_lon_rad = [math.radians(x) for x in self.node_lons]
         deg = [0] * len(nodes)
         for i, n in enumerate(nodes):
             deg[i] = len(self.adj[n])
@@ -228,17 +261,35 @@ class RailGraph:
             head[i + 1] = head[i] + deg[i]
         edge_to = [0] * head[-1]
         edge_w = [0.0] * head[-1]
+        # 每条有向边所属线路的编号（0 = 未知），供跨线惩罚使用
+        edge_line_id = [0] * head[-1]
+        line_names = [None]            # 编号 -> 线路名
+        line_to_id = {}
         fill = head[:]
         for i, n in enumerate(nodes):
             k = fill[i]
             for m, w in self.adj[n].items():
                 edge_to[k] = pos[m]
                 edge_w[k] = w
+                nm = self.edge_line.get((n, m))
+                if nm:
+                    # 归一化：把「京广高速线/京广铁路/京广线」视为同一条线，
+                    # 避免同线异名被当成跨线（跨线惩罚会误伤）。
+                    nm = normalize_line_name(nm)
+                    lid = line_to_id.get(nm)
+                    if lid is None:
+                        lid = len(line_names)
+                        line_names.append(nm)
+                        line_to_id[nm] = lid
+                    edge_line_id[k] = lid
                 k += 1
             fill[i] = k
         self.head = head
         self.edge_to = edge_to
         self.edge_w = edge_w
+        self.edge_line_id = edge_line_id
+        self.line_names = line_names
+        self.line_to_id = line_to_id
         self.pos = pos
 
     def snap(self, lat, lon, radius_deg=1.0):
@@ -310,11 +361,14 @@ class RailGraph:
             return best, bd
         return scan(None)
 
-    def dijkstra(self, src, dst, penalty=None, factor=1.0):
+    def dijkstra(self, src, dst, penalty=None, factor=1.0, line_bonus=None):
         """A* 最短路搜索（启发式 = 到终点的大圆距离，可采纳且一致）。
 
         使用 CSR 扁平邻接数组 + 数组式状态，避免字典/元组迭代开销。
         penalty/factor：对指定有向边乘以绕行惩罚系数，用于「指定里程」规划。
+        line_bonus：可选 set，线路编号集合。属于这些线路的边会乘 factor
+            （factor > 1 表示「惩罚线外」= 奖励 line_bonus 里的线路），
+            用于「跨线惩罚」——让路线尽量留在主干线上，少换线。
         返回 (总长米, 节点 id 路径列表)，不可达返回 (None, None)。
         """
         if src == dst:
@@ -322,30 +376,51 @@ class RailGraph:
         lats, lons = self.lats, self.lons
         head, edge_to, edge_w = self.head, self.edge_to, self.edge_w
         node_ids, pos = self.node_ids, self.pos
+        edge_line_id = self.edge_line_id
+        # 预计算：CSR 索引 -> 经纬度，避免每轮读 node_ids 再二次索引
+        nlat, nlon = self.node_lats, self.node_lons
         N = len(node_ids)
 
         s_i = pos[src]
         t_i = pos[dst]
-        tlat, tlon = lats[dst], lons[dst]
-        hav = haversine
+        tlat, tlon = nlat[t_i], nlon[t_i]
         INF = float('inf')
+        _sin, _cos, _asin, _sqrt = math.sin, math.cos, math.asin, math.sqrt
+        _rad = math.radians
+        _pi = math.pi
+        R2 = 2.0 * EARTH_R
+        t_rad = _rad(tlat)
+        t_rad_lon = _rad(tlon)
+
+        # 预计算弧度后，启发式只做查表和三角运算，避免每次 math.radians。
+        # 为省掉约 12 万次函数调用开销，这里把启发式计算内联进主循环。
+        lat_rad, lon_rad = self.node_lat_rad, self.node_lon_rad
+        cos_t = _cos(t_rad)
+        sin, cos, asin, sqrt = _sin, _cos, _asin, _sqrt
+        half = 0.5
 
         dist = [INF] * N
         prev = [-1] * N
         done = bytearray(N)
         dist[s_i] = 0.0
-        h0 = hav(lats[src], lons[src], tlat, tlon)
-        pq = [(h0, 0.0, s_i)]
+
+        def _h(i):
+            r1 = lat_rad[i]
+            dlat = r1 - t_rad
+            dlon = lon_rad[i] - t_rad_lon
+            a = sin(dlat * half) ** 2 + cos(r1) * cos_t * sin(dlon * half) ** 2
+            return R2 * asin(sqrt(a if a < 1.0 else 1.0))
+
+        pq = [(_h(s_i), 0.0, s_i)]
+        _heappop, _heappush = heapq.heappop, heapq.heappush
 
         while pq:
-            f, d, i = heapq.heappop(pq)
+            f, d, i = _heappop(pq)
             if done[i]:
                 continue
             done[i] = 1
             if i == t_i:
                 break
-            li = lats[node_ids[i]]
-            lo = lons[node_ids[i]]
             for k in range(head[i], head[i + 1]):
                 j = edge_to[k]
                 if done[j]:
@@ -353,13 +428,15 @@ class RailGraph:
                 w = edge_w[k]
                 if penalty is not None and w and (i, j) in penalty:
                     w *= factor
+                if line_bonus is not None and w:
+                    # 不在主干线路上的边加权：只要不是主干线，就按 factor 惩罚
+                    if edge_line_id[k] not in line_bonus:
+                        w *= factor
                 nd = d + w
                 if nd < dist[j]:
                     dist[j] = nd
                     prev[j] = i
-                    vlat = lats[node_ids[j]]
-                    vlon = lons[node_ids[j]]
-                    heapq.heappush(pq, (nd + hav(vlat, vlon, tlat, tlon), nd, j))
+                    _heappush(pq, (nd + _h(j), nd, j))
 
         if dist[t_i] == INF:
             return None, None
@@ -369,7 +446,40 @@ class RailGraph:
             cur = prev[cur]
             path_i.append(cur)
         path_i.reverse()
-        return dist[t_i], [node_ids[i] for i in path_i]
+        path = [node_ids[i] for i in path_i]
+        # dist[t_i] 是在「加权」代价下的距离（含跨线/绕行惩罚）。
+        # 返回给调用方时必须是真实里程，否则里程会被惩罚系数放大。
+        if penalty is None and line_bonus is None:
+            return dist[t_i], path
+        real = 0.0
+        for a, b in zip(path, path[1:]):
+            real += self.adj[a].get(b, 0.0)
+        return real, path
+
+    def path_line_stats(self, path):
+        """统计路径上每条线路的里程，返回 {归一化线路名: 米}。（None 表示未知）"""
+        stats = {}
+        for a, b in zip(path, path[1:]):
+            nm = self.edge_line.get((a, b))
+            data = self.adj[a].get(b, 0.0)
+            if nm:
+                nm = normalize_line_name(nm)
+                stats[nm] = stats.get(nm, 0.0) + data
+            else:
+                stats[None] = stats.get(None, 0.0) + data
+        return stats
+
+    def path_switch_count(self, path):
+        """线路切换次数（相邻边属于不同线路的次数）。"""
+        switch = 0
+        prev = None
+        for a, b in zip(path, path[1:]):
+            nm = self.edge_line.get((a, b))
+            nm = normalize_line_name(nm) if nm else None
+            if prev is not None and nm != prev:
+                switch += 1
+            prev = nm
+        return switch
 
     def path_length(self, path):
         total = 0.0
@@ -413,7 +523,8 @@ class RailService:
             print('[warn] 读取 station_lanes.json 失败: %s' % e)
             return {}
 
-    def route(self, from_code, to_code, target_km=None, ver=1):
+    def route(self, from_code, to_code, target_km=None, ver=1,
+              same_line=False, all_schemes=False):
         t0 = time.time()
         # 支持电报码 / 中文站名，统一解析成电报码
         from_code, err1 = self.stations.resolve(from_code)
@@ -441,8 +552,45 @@ class RailService:
         if src_node is None or dst_node is None:
             return {'ok': False, 'code': 422, 'error': '车站附近没有可用铁路网络'}
 
+        # 全方案模式：列出所有非微调的走行方案
+        if all_schemes:
+            schemes = self.all_schemes(src_node, dst_node)
+            if not schemes:
+                return {'ok': False, 'code': 422,
+                        'error': '两站之间在铁路网络中不可达',
+                        'from': s1['name'], 'to': s2['name']}
+            out_schemes = []
+            for sc in schemes:
+                coords, ferries = self._path_coords(sc['path'])
+                passed = self._stations_along(
+                    sc['path'], from_code.upper(), to_code.upper(), coords=coords)
+                fk = round(sum(f['km'] for f in (ferries or [])), 2)
+                out_schemes.append({
+                    'label': sc['label'],
+                    'note': sc['note'],
+                    'lengthKm': sc['lengthKm'],
+                    'switchCount': sc['switchCount'],
+                    'lines': [{'name': n, 'km': k} for n, k in sc['lines']],
+                    'stationCount': len(passed),
+                    'ferryKm': fk,
+                    'geometry': {'type': 'LineString', 'coordinates': coords},
+                    'nodeCount': len(sc['path']),
+                })
+            return {
+                'ok': True,
+                'mode': 'all',
+                'from': {'code': from_code.upper(), 'name': s1['name'],
+                         'lat': s1['lat'], 'lon': s1['lon']},
+                'to': {'code': to_code.upper(), 'name': s2['name'],
+                       'lat': s2['lat'], 'lon': s2['lon']},
+                'schemeCount': len(out_schemes),
+                'schemes': out_schemes,
+                'elapsedMs': int((time.time() - t0) * 1000),
+            }
+
         # 指定里程规划：目标里程大于最短路时，寻找最接近该里程的绕行线路
         km_plan = None
+        same_line_used = False
         if target_km is not None:
             length, path, ok = self.plan_by_km(src_node, dst_node, target_km, ver)
             if path is None:
@@ -462,13 +610,20 @@ class RailService:
             }
         else:
             # 计算结果缓存（铁路网静态，几何与途经车站可复用）
-            ck = (src_node, dst_node)
+            ck = (src_node, dst_node, same_line)
             with self._route_lock:
                 cached = self._route_cache.get(ck)
             if cached is not None:
-                length, coords, passed, n_nodes, ferries = cached
+                length, coords, passed, n_nodes, ferries, same_line_used = cached
             else:
-                length, path = g.dijkstra(src_node, dst_node)
+                if same_line:
+                    # 跨线惩罚：并行试几组「主干线集合 + 惩罚系数」，
+                    # 选线路切换最少、且里程不显著增加的那条。
+                    length, path, same_line_used = self._route_same_line(
+                        src_node, dst_node)
+                else:
+                    length, path = g.dijkstra(src_node, dst_node)
+                    same_line_used = False
                 if path is None:
                     return {'ok': False, 'code': 422,
                             'error': '两站之间在铁路网络中不可达',
@@ -479,7 +634,8 @@ class RailService:
                     if len(self._route_cache) >= self._CACHE_MAX:
                         self._route_cache.clear()
                     n_nodes = len(path)
-                    self._route_cache[ck] = (length, coords, passed, n_nodes, ferries)
+                    self._route_cache[ck] = (length, coords, passed, n_nodes, ferries,
+                                             same_line_used)
 
         warnings = []
         # 吸附过远说明 OSM 中该段线路可能断链，接口如实提示
@@ -517,9 +673,144 @@ class RailService:
                 'type': 'LineString',
                 'coordinates': coords,
             },
+            'sameLine': bool(same_line_used),
             'nodeCount': n_nodes,
             'elapsedMs': int((time.time() - t0) * 1000),
         }
+
+    def _route_same_line(self, src, dst, tolerance=0.25):
+        """跨线惩罚：在里程可接受的前提下，让路线尽量留在同一条干线上。
+
+        用多线程并行跑多组候选（主干线集合 × 惩罚系数），然后按
+        「线路切换更少、里程增加在 tolerance 以内」挑最优。
+
+        返回 (里程米, 路径, 是否采用同线方案)。
+        """
+        g = self.graph
+        base_len, base_path = g.dijkstra(src, dst)
+        if base_path is None:
+            return None, None, False
+        stats = g.path_line_stats(base_path)
+        known = [(nm, v) for nm, v in stats.items() if nm]
+        if len(known) <= 2:
+            # 本来就只有 1~2 条线，没有换线可优化
+            return base_len, base_path, False
+        known.sort(key=lambda kv: -kv[1])
+
+        base_switch = g.path_switch_count(base_path)
+        # 构造候选：top_k（1/2/3）× factor（1.3/1.6/2.0）
+        tasks = []
+        for top_k in (1, 2, 3):
+            if len(known) <= top_k:
+                continue
+            allow = set()
+            for nm, _ in known[:top_k]:
+                lid = g.line_to_id.get(nm)
+                if lid:
+                    allow.add(lid)
+            if not allow:
+                continue
+            for factor in (1.3, 1.6, 2.0):
+                tasks.append((top_k, factor, allow))
+
+        def run_task(item):
+            top_k, factor, allow = item
+            length, path = g.dijkstra(src, dst, factor=factor, line_bonus=allow)
+            if path is None:
+                return None
+            if length > base_len * (1.0 + tolerance):
+                return None
+            return (length, path, g.path_switch_count(path))
+
+        # 多线程并行（dijkstra 是纯 Python，GIL 下并发收益有限，
+        # 但这里还能摊薄 IO/调度开销；线程数受 CPU 核数限制）
+        best = None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(6, (os.cpu_count() or 2))) as ex:
+                for r in ex.map(run_task, tasks):
+                    if not r:
+                        continue
+                    length, path, sw = r
+                    if best is None or sw < best[2]:
+                        best = (length, path, sw)
+        except Exception as e:
+            print('[warn] 并行评估失败，回退顺序执行: %s' % e)
+            for t in tasks:
+                r = run_task(t)
+                if r and (best is None or r[2] < best[2]):
+                    best = r
+
+        if best and best[2] < base_switch:
+            return best[0], best[1], True
+        return base_len, base_path, False
+
+    def all_schemes(self, src, dst, max_n=6):
+        """列出全部走行方案（不含微调）。
+
+        依次尝试多种「跨线惩罚」策略，收集去重后的候选路线：
+          - 最短路
+          - 允许前 1/2/3 条主干线、不同惩罚系数
+          - 指定里程规划的整段候选（若可用）
+        最终按里程升序排列，并附带每条路线的线路构成。
+        """
+        g = self.graph
+        base_len, base_path = g.dijkstra(src, dst)
+        if base_path is None:
+            return []
+        schemes = []
+
+        def add_scheme(path, label, note=''):
+            if not path:
+                return
+            length = 0.0
+            for a, b in zip(path, path[1:]):
+                length += g.adj[a].get(b, 0.0)
+            # 去重：路径节点序列相同即视为同一方案
+            sig = tuple(path)
+            for s in schemes:
+                if s['_sig'] == sig:
+                    return
+            stats = g.path_line_stats(path)
+            known = {nm: round(v / 1000.0, 1) for nm, v in stats.items() if nm}
+            schemes.append({
+                '_sig': sig,
+                'label': label,
+                'note': note,
+                'lengthKm': round(length / 1000.0, 2),
+                'switchCount': g.path_switch_count(path),
+                'lines': sorted(known.items(), key=lambda kv: -kv[1])[:5],
+                'path': path,
+            })
+
+        add_scheme(base_path, '最短路')
+
+        stats = g.path_line_stats(base_path)
+        known = [(nm, v) for nm, v in stats.items() if nm]
+        known.sort(key=lambda kv: -kv[1])
+
+        for top_k in (1, 2, 3):
+            if len(known) <= top_k:
+                continue
+            allow = set()
+            for nm, _ in known[:top_k]:
+                lid = g.line_to_id.get(nm)
+                if lid:
+                    allow.add(lid)
+            if not allow:
+                continue
+            for factor in (1.3, 1.6, 2.0):
+                alt_len, alt_path = g.dijkstra(src, dst, factor=factor,
+                                               line_bonus=allow)
+                if alt_path:
+                    add_scheme(alt_path, '同线偏好 top%d' % top_k,
+                               '主干线 %s，阈值 %.1f' % (
+                                   '、'.join(nm for nm, _ in known[:top_k]), factor))
+
+        schemes.sort(key=lambda s: s['lengthKm'])
+        for s in schemes:
+            s.pop('_sig', None)
+        return schemes[:max_n]
 
     def plan_by_km(self, src, dst, target_km, ver=1):
         """指定里程规划：找一条总里程尽量接近 target_km 的线路。
@@ -953,8 +1244,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {'ok': False,
                                             'error': 'ver 参数只能是 1（整段）或 2（微调）',
                                             'got': ver_raw})
+            # same_line=1 启用跨线惩罚（尽量同线）
+            same_line = (qs.get('same_line') or ['0'])[0] in ('1', 'true', 'yes')
+            # all=1 列出全方案（不含微调）
+            all_mode = (qs.get('all') or ['0'])[0] in ('1', 'true', 'yes')
             try:
-                result = self.service.route(frm, to, target_km, ver)
+                result = self.service.route(frm, to, target_km, ver,
+                                            same_line=same_line,
+                                            all_schemes=all_mode)
             except Exception as e:
                 print('[error]', e)
                 return self._send(500, {'ok': False, 'error': '内部错误: %s' % e})

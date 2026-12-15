@@ -39,6 +39,16 @@
   }
   .field select:focus { border-color: #2f7ee0; box-shadow: 0 0 0 3px rgba(47,126,224,.12); }
 
+  .checkbox-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  .checkbox-row .cb {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; color: #444; cursor: pointer; margin: 0; padding: 0;
+    white-space: nowrap; line-height: 1.2;
+  }
+  .checkbox-row .cb input {
+    cursor: pointer; flex-shrink: 0; margin: 0; width: 14px; height: 14px;
+  }
+
   .swap {
     position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
     width: 30px; height: 30px; border: none; border-radius: 50%;
@@ -164,6 +174,11 @@
         <option value="1">整段（快，精度差几十公里）</option>
         <option value="2">微调（慢，精度 1km 内）</option>
       </select>
+    </div>
+
+    <div class="field checkbox-row">
+      <label class="cb"><input type="checkbox" id="sameLine"> 尽量同线（跨线惩罚）</label>
+      <label class="cb"><input type="checkbox" id="allMode"> 列出全方案</label>
     </div>
 
     <button class="btn" id="go">查询线路</button>
@@ -379,6 +394,8 @@ async function doRoute() {
       url += '&km=' + encodeURIComponent(kmNum);
       url += '&ver=' + encodeURIComponent($('ver').value || '1');
     }
+    if ($('sameLine').checked) url += '&same_line=1';
+    if ($('allMode').checked) url += '&all=1';
     const r = await fetch(url);
     const j = await r.json();
     if (!j.ok) {
@@ -387,11 +404,81 @@ async function doRoute() {
       return;
     }
     hideMsg();
+    if (j.mode === 'all') { renderSchemes(j); return; }
     render(j);
   } catch (e) {
     showMsg('请求失败：' + e.message + '，请确认算路服务已在 8889 端口运行', true);
   } finally {
     btn.disabled = false; btn.textContent = '查询线路';
+  }
+}
+
+function renderSchemes(j) {
+  // 全方案模式：把每个方案画成不同颜色的线，并列出里程/换线数
+  $('result').classList.add('show');
+  $('rFrom').textContent = j.from.name;
+  $('rTo').textContent = j.to.name;
+  const schemes = j.schemes || [];
+  $('sKm').textContent = schemes.length ? schemes[0].lengthKm.toFixed(1) : '-';
+  $('sSt').textContent = schemes.length ? (schemes[0].stationCount || 0) : 0;
+  $('kmPlanBox').style.display = 'none';
+  $('warnBox').style.display = 'none';
+  $('warnBox').textContent = '';
+
+  // 清旧图层
+  if (polyline) { map.remove(polyline); polyline = null; }
+  if (startMarker) { map.remove(startMarker); startMarker = null; }
+  if (endMarker) { map.remove(endMarker); endMarker = null; }
+  stationMarkers.forEach(m => map.remove(m)); stationMarkers = [];
+  ferryLines.forEach(m => map.remove(m)); ferryLines = [];
+
+  const COLORS = ['#2f7ee0', '#18a058', '#d03050', '#d97706', '#7c3aed', '#0891b2'];
+  let allPts = [];
+  schemes.forEach((sc, i) => {
+    const pts = sc.geometry.coordinates.map(c => wgs84ToGcj02(c[0], c[1]));
+    allPts = allPts.concat(pts);
+    const pl = new AMap.Polyline({
+      path: pts,
+      strokeColor: COLORS[i % COLORS.length],
+      strokeWeight: i === 0 ? 5 : 3,
+      strokeOpacity: i === 0 ? 0.95 : 0.75,
+      zIndex: 50 - i,
+    });
+    map.add(pl);
+    ferryLines.push(pl);   // 借用图层数组以便清理
+  });
+
+  // 车站列表显示方案
+  const box = $('stationList');
+  box.innerHTML = '';
+  box.classList.remove('collapsed');
+  schemes.forEach((sc, i) => {
+    const d = document.createElement('div');
+    d.className = 'station-item';
+    d.innerHTML = '<span class="nm"><b style="color:' + COLORS[i % COLORS.length] + '">■</b> '
+      + escapeHtml(sc.label) + '</span>'
+      + '<span class="km">' + sc.lengthKm.toFixed(1) + ' km · 换线' + sc.switchCount + '</span>';
+    box.appendChild(d);
+  });
+  $('toggleSt').style.display = 'none';
+
+  // 视野适配
+  if (allPts.length) {
+    let minLng = 180, maxLng = -180, minLat = 90, maxLat = -90;
+    for (const pt of allPts) {
+      if (pt[0] < minLng) minLng = pt[0];
+      if (pt[0] > maxLng) maxLng = pt[0];
+      if (pt[1] < minLat) minLat = pt[1];
+      if (pt[1] > maxLat) maxLat = pt[1];
+    }
+    const cLng = (minLng + maxLng) / 2, cLat = (minLat + maxLat) / 2;
+    const vw = Math.max(window.innerWidth - 440, 360);
+    const vh = Math.max(window.innerHeight - 140, 260);
+    const cosLat = Math.cos(cLat * Math.PI / 180);
+    const zL = Math.log2(vw * 360 / ((maxLng - minLng) * 256));
+    const zT = Math.log2(vh * 360 * cosLat / ((maxLat - minLat) * 256));
+    let z = Math.max(3, Math.min(Math.floor(Math.min(zL, zT)), 15));
+    map.setZoomAndCenter(z, [cLng, cLat]);
   }
 }
 

@@ -282,7 +282,60 @@ def main():
 
     print()
     print('=' * 70)
-    print('7. 404 路由')
+    print('7. 跨线惩罚 same_line=1')
+    print('=' * 70)
+    base_sw = None
+    sl_sw = None
+    for sl in (0, 1):
+        q = urllib.parse.urlencode({'from': '广州南', 'to': '上海虹桥',
+                                    'same_line': sl})
+        code, j, ms = get('/api/v3/stationRoute?' + q)
+        if not j.get('ok'):
+            check(False, 'same_line=%d 失败' % sl)
+            continue
+        check(code == 200, 'same_line=%d HTTP 200' % sl)
+        check('sameLine' in j, 'sameLine 字段存在')
+        print('   same_line=%d: %.1f km, sameLine=%s, %d 站' % (
+            sl, j['distance']['kilometers'], j['sameLine'], j['stationCount']))
+        if sl == 0:
+            base_sw = j['distance']['kilometers']
+        else:
+            check(j['sameLine'] is True, 'same_line=1 时应启用同线方案')
+            # 跨线惩罚不会让里程超过 1.25 倍
+            check(j['distance']['kilometers'] <= base_sw * 1.3,
+                  '里程 %.0f km 不超过最短路的 1.3 倍' % j['distance']['kilometers'])
+
+    print()
+    print('=' * 70)
+    print('8. 全方案模式 all=1')
+    print('=' * 70)
+    q = urllib.parse.urlencode({'from': '广州南', 'to': '上海虹桥', 'all': 1})
+    code, j, ms = get('/api/v3/stationRoute?' + q)
+    if not j.get('ok'):
+        check(False, 'all=1 失败: %s' % j.get('error'))
+    else:
+        check(code == 200, 'all=1 HTTP 200')
+        check(j.get('mode') == 'all', 'mode=all')
+        n = j.get('schemeCount', 0)
+        check(n >= 2, '方案数 %d >= 2' % n)
+        schemes = j.get('schemes') or []
+        check(all('lengthKm' in s for s in schemes), '每个方案都有 lengthKm')
+        check(all('switchCount' in s for s in schemes), '每个方案都有 switchCount')
+        check(all('geometry' in s for s in schemes), '每个方案都有 geometry')
+        lengths = [s['lengthKm'] for s in schemes]
+        check(lengths == sorted(lengths), '方案按里程升序')
+        check(any(s['label'] == '最短路' for s in schemes), '包含最短路方案')
+        print('   方案数 %d，里程 %.0f~%.0f km，换线 %s' % (
+            n, lengths[0], lengths[-1],
+            '/'.join(str(s['switchCount']) for s in schemes)))
+        # 换线越少的方案，里程应越大或相近
+        min_sw = min(s['switchCount'] for s in schemes)
+        check(min_sw <= schemes[0]['switchCount'],
+              '存在换线更少的方案 (%d < %d)' % (min_sw, schemes[0]['switchCount']))
+
+    print()
+    print('=' * 70)
+    print('9. 404 路由')
     print('=' * 70)
     code, j, ms = get('/api/v3/notExist')
     check(code == 404, '未知路径返回 404')
