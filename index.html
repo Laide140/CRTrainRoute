@@ -542,13 +542,17 @@ function render(j) {
   });
   map.add(polyline);
 
-  // 跨海轮渡段：用虚线单独绘制，直观区分「铁路走行」与「乘船过海」
+  // 跨海轮渡 / 数据断链段：用虚线单独绘制
+  //   - 跨海（琼州/平潭海峡）：青绿虚线 + ⛴ 轮渡 标签
+  //   - 陆地断链（如济宁）：橙色虚线 + ⚠ 断链 标签（按直线补齐，里程为近似值）
   if (j.ferry && j.ferry.hasFerry && j.ferry.segments && j.ferry.segments.length) {
     j.ferry.segments.forEach(seg => {
+      const isSea = seg.crossSea !== false;
+      const color = isSea ? '#00a3a3' : '#d97706';
       const ferryLine = new AMap.Polyline({
         path: [wgs84ToGcj02(seg.from[0], seg.from[1]),
                wgs84ToGcj02(seg.to[0], seg.to[1])],
-        strokeColor: '#00a3a3',
+        strokeColor: color,
         strokeWeight: 4,
         strokeOpacity: 0.95,
         strokeStyle: 'dashed',
@@ -557,14 +561,13 @@ function render(j) {
       });
       map.add(ferryLine);
       ferryLines.push(ferryLine);
-      // 跨海段中点加一个船运标签
       const midLng = (seg.from[0] + seg.to[0]) / 2;
       const midLat = (seg.from[1] + seg.to[1]) / 2;
       const label = new AMap.Marker({
         position: wgs84ToGcj02(midLng, midLat),
-        content: '<div style="background:#00a3a3;color:#fff;padding:2px 8px;border-radius:10px;' +
+        content: '<div style="background:' + color + ';color:#fff;padding:2px 8px;border-radius:10px;' +
                  'font-size:11px;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.3)">' +
-                 '⛴ 轮渡 ' + seg.km.toFixed(1) + ' km</div>',
+                 (isSea ? '⛴ 轮渡 ' : '⚠ 断链 ') + seg.km.toFixed(1) + ' km</div>',
         offset: new AMap.Pixel(0, 0),
         zIndex: 130
       });

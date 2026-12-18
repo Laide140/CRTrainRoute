@@ -282,7 +282,30 @@ def main():
 
     print()
     print('=' * 70)
-    print('7. 跨线惩罚 same_line=1')
+    print('7. 数据断链车站（济宁）：吸附不再跑偏')
+    print('=' * 70)
+    q = urllib.parse.urlencode({'from': '洛阳', 'to': '济宁'})
+    code, j, ms = get('/api/v3/stationRoute?' + q)
+    if not j.get('ok'):
+        check(False, '洛阳→济宁 失败: %s' % j.get('error'))
+    else:
+        check(code == 200, 'HTTP 200')
+        # 济宁站吸附偏移应从 14.7km 降到 <1km
+        check(j['to']['snapOffsetM'] < 1000,
+              '济宁站吸附 %.0f m < 1km' % j['to']['snapOffsetM'])
+        check(j['ferry']['hasFerry'] is True, '含断链补齐段')
+        # 陆地断链不应报"需乘船过海"
+        check(not any('乘船过海' in w for w in j['warnings']),
+              '陆地断链不提示乘船过海')
+        check(any('断链' in w for w in j['warnings']), '提示为数据断链')
+        print('   洛阳→济宁 %.1f km, 吸附 %.0f/%.0fm' % (
+            j['distance']['kilometers'], j['from']['snapOffsetM'],
+            j['to']['snapOffsetM']))
+        print('   warnings: %s' % j['warnings'])
+
+    print()
+    print('=' * 70)
+    print('8. 跨线惩罚 same_line=1')
     print('=' * 70)
     base_sw = None
     sl_sw = None
@@ -307,7 +330,7 @@ def main():
 
     print()
     print('=' * 70)
-    print('8. 全方案模式 all=1')
+    print('9. 全方案模式 all=1')
     print('=' * 70)
     q = urllib.parse.urlencode({'from': '广州南', 'to': '上海虹桥', 'all': 1})
     code, j, ms = get('/api/v3/stationRoute?' + q)
@@ -335,7 +358,7 @@ def main():
 
     print()
     print('=' * 70)
-    print('9. 404 路由')
+    print('10. 404 路由')
     print('=' * 70)
     code, j, ms = get('/api/v3/notExist')
     check(code == 404, '未知路径返回 404')

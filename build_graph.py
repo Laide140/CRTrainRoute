@@ -302,13 +302,17 @@ def main():
     print('连通分量 %d 个，最大分量含 %d 节点 (%.1f%%)' % (
         cid, sizes[big_comp], 100.0 * sizes[big_comp] / len(out_adj)))
 
-    # ---------- 跨海连接（轮渡） ----------
-    # OSM 只记录轨道、不含轮渡航段，海南岛铁路因此自成孤立分量、无法与大陆
-    # 联网。这里为「含车站且规模足够」的孤立分量，找一条距主网最近的点对，
-    # 按直线距离建一条跨海边（视为轮渡），使寻路可穿越琼州海峡。
+    # ---------- 跨海/断链连接 ----------
+    # 两类孤立分量需要接入主网：
+    #   1) 跨海：OSM 只记录轨道、不含轮渡航段，海南岛铁路因此与大陆断开；
+    #   2) 站场断链：OSM 里某些车站周边轨道被画成独立小段（如济宁站仅 6 个
+    #      节点、距主网 13km），若不连入，车站会被吸附到十几公里外的主网
+    #      节点，导致里程失真。
+    # 统一做法：为每个「含车站的孤立分量」找一条距主网最近的点对，按直线距离
+    # 建一条边；距离 < FERRY_MIN_KM 视为站内断链直接补齐，否则记为跨海轮渡。
     FERRY_MAX_KM = 60.0      # 跨海直线距离上限
     FERRY_MIN_KM = 5.0       # 低于此距离视为站场内部断链，直接补齐、不算轮渡
-    FERRY_MIN_COMP = 20      # 孤立分量至少这么多节点才连
+    FERRY_MIN_COMP = 1       # 孤立分量节点数下限（1=不限制，所有含车站的孤岛都连）
     ferry_edges = []
     patched = 0
 
@@ -341,6 +345,18 @@ def main():
                 break
         return best, bd
 
+    def is_sea(lng, lat):
+        """判断该点是否位于中国近海（琼州海峡 / 平潭海峡）。
+
+        用于区分「真跨海轮渡」与「陆地铁路断链」：
+        前者提示需乘船过海，后者只提示数据可能不完整。
+        """
+        if 109.4 < lng < 111.6 and 18.9 < lat < 20.6:
+            return True     # 琼州海峡
+        if 119.4 < lng < 120.1 and 25.2 < lat < 25.9:
+            return True     # 平潭海峡
+        return False
+
     for c, codes in sorted(station_comp.items(), key=lambda kv: -sizes.get(kv[0], 0)):
         if sizes.get(c, 0) < FERRY_MIN_COMP:
             continue
@@ -364,14 +380,18 @@ def main():
         if d < FERRY_MIN_KM * 1000:
             patched += 1
             continue
+        mid_lng = (lons[mn] + lons[hn]) / 2.0
+        mid_lat = (lats[mn] + lats[hn]) / 2.0
         ferry_edges.append({
             'from': [round(lons[mn], 6), round(lats[mn], 6)],
             'to': [round(lons[hn], 6), round(lats[hn], 6)],
             'km': round(d / 1000.0, 2),
             'stations': names,
+            'crossSea': is_sea(mid_lng, mid_lat),
         })
-        print('  跨海连接：主网(%.4f,%.4f) <-> 孤岛(%.4f,%.4f) 直线 %.2f km，'
+        print('  %s：主网(%.4f,%.4f) <-> 孤岛(%.4f,%.4f) 直线 %.2f km，'
               '连接 %d 节点 / 车站 %s' % (
+                  '跨海轮渡' if is_sea(mid_lng, mid_lat) else '断链补齐',
                   lons[mn], lats[mn], lons[hn], lats[hn], d / 1000.0,
                   sizes.get(c, 0), '、'.join(names[:4])))
 

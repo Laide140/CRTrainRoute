@@ -225,9 +225,16 @@ class RailGraph:
         # 跨海轮渡段（建图时补入的边），用于在结果中标注
         self.ferry_edges = g.get('ferry_edges', [])
         self.ferry_set = set()
+        # 真跨海（琼州/平潭海峡）与陆地断链补齐，用于在结果里给出不同提示
+        self.ferry_cross = {}
         for fe in self.ferry_edges:
-            self.ferry_set.add((tuple(fe['from']), tuple(fe['to'])))
-            self.ferry_set.add((tuple(fe['to']), tuple(fe['from'])))
+            k1 = (tuple(fe['from']), tuple(fe['to']))
+            k2 = (tuple(fe['to']), tuple(fe['from']))
+            self.ferry_set.add(k1)
+            self.ferry_set.add(k2)
+            cross = bool(fe.get('crossSea', True))
+            self.ferry_cross[k1] = cross
+            self.ferry_cross[k2] = cross
         self._build_index()
 
     def _build_index(self):
@@ -643,10 +650,14 @@ class RailService:
             if off > 2000:
                 warnings.append('%s%s距最近铁路网 %.1f km，该段线路数据可能不完整，'
                                 '里程为近似值' % (label, nm, off / 1000.0))
-        # 跨海轮渡段（琼州海峡）：OSM 无轮渡航线，按两端直线距离计入里程
+        # 跨海轮渡段（琼州海峡）与陆地数据断链，按两端直线距离计入里程
         ferry_km = round(sum(f['km'] for f in (ferries or [])), 2)
-        if ferries:
-            warnings.append('线路含跨海轮渡段 %.1f km（按直线距离计），需乘船过海' % ferry_km)
+        sea_km = round(sum(f['km'] for f in (ferries or []) if f.get('crossSea', True)), 2)
+        land_km = round(ferry_km - sea_km, 2)
+        if sea_km > 0:
+            warnings.append('线路含跨海轮渡段 %.1f km（按直线距离计），需乘船过海' % sea_km)
+        if land_km > 0:
+            warnings.append('线路含 %.1f km 数据断链段（按直线补齐，里程为近似值）' % land_km)
 
         return {
             'ok': True,
@@ -1006,10 +1017,12 @@ class RailService:
                 out.append(to_coord(n))
                 last = n
             if is_ferry:
+                k = (tuple(to_coord(a)), tuple(to_coord(b)))
                 ferries.append({
                     'from': out[start_idx],
                     'to': out[-1],
                     'km': round(hav(lats[a], lons[a], lats[b], lons[b]) / 1000.0, 2),
+                    'crossSea': g.ferry_cross.get(k, True),
                 })
         return out, ferries
 
