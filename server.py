@@ -18,6 +18,7 @@ import json
 import math
 import os
 import pickle
+import re
 import threading
 import time
 import urllib.parse
@@ -823,6 +824,119 @@ class RailService:
             s.pop('_sig', None)
         return schemes[:max_n]
 
+    def route_multi(self, names, all_schemes=False, same_line=False):
+        """多站途径算路：按顺序逐段求最短路，返回每段与总计。
+
+        names: 车站名/电报码列表，第一个为起点、最后一个为终点，
+               中间的为途经站（必须依次经过）。
+        all_schemes=True 时，每段调用 all_schemes 给出多个候选方案，
+               并在返回中给出每段的多方案。
+        """
+        t0 = time.time()
+        if len(names) < 2:
+            return {'ok': False, 'code': 400,
+                    'error': '至少需要两个车站（起点和终点）'}
+
+        codes = []
+        stations = []
+        for nm in names:
+            code, err = self.stations.resolve(nm)
+            if err:
+                return {'ok': False, 'code': 404, 'error': err,
+                        'hint': '可填电报码(如 IZQ)或站名(如 广州南)'}
+            info, _ = self.stations.get(code)
+            if not info:
+                return {'ok': False, 'code': 404,
+                        'error': '车站 %s 暂无坐标' % code,
+                        'hint': '12306 未提供该站坐标'}
+            codes.append(code)
+            stations.append(info)
+
+        g = self.graph
+        nodes = []
+        offs = []
+        for info in stations:
+            n, off = g.nearest_node(info['lat'], info['lon'])
+            if n is None:
+                return {'ok': False, 'code': 422,
+                        'error': '车站 %s 附近没有可用铁路网络' % info['name']}
+            nodes.append(n)
+            offs.append(off)
+
+        # 逐段求解
+        legs = []
+        total_len = 0.0
+        for i in range(len(names) - 1):
+            a, b = nodes[i], nodes[i + 1]
+            if all_schemes:
+                schemes = self.all_schemes(a, b)
+            else:
+                length, path = g.dijkstra(a, b)
+                schemes = ([{'label': '最短路', 'note': '', 'lengthKm': round(length / 1000.0, 2),
+                             'switchCount': g.path_switch_count(path),
+                             'lines': [(n, round(v / 1000.0, 1))
+                                       for n, v in sorted(g.path_line_stats(path).items(),
+                                                          key=lambda kv: -kv[1])[:5]],
+                             'path': path}]
+                           if path else [])
+            if not schemes:
+                return {'ok': False, 'code': 422,
+                        'error': '%s → %s 之间不可达' % (
+                            stations[i]['name'], stations[i + 1]['name'])}
+
+            leg_schemes = []
+            for sc in schemes:
+                coords, ferries = self._path_coords(sc['path'])
+                passed = self._stations_along(
+                    sc['path'], codes[i].upper(), codes[i + 1].upper(), coords=coords)
+                fk = round(sum(f['km'] for f in (ferries or [])), 2)
+                leg_schemes.append({
+                    'label': sc['label'],
+                    'note': sc.get('note', ''),
+                    'lengthKm': sc['lengthKm'],
+                    'switchCount': sc['switchCount'],
+                    'lines': [{'name': n, 'km': k} for n, k in sc['lines']],
+                    'stationCount': len(passed),
+                    'stations': passed,
+                    'ferryKm': fk,
+                    'ferry': {
+                        'hasFerry': bool(ferries),
+                        'km': fk,
+                        'segments': ferries or [],
+                    },
+                    'geometry': {'type': 'LineString', 'coordinates': coords},
+                    'nodeCount': len(sc['path']),
+                })
+            # 该段的最短里程（用于总计）
+            leg_min = min(s['lengthKm'] for s in leg_schemes)
+            total_len += leg_min
+            legs.append({
+                'from': {'code': codes[i], 'name': stations[i]['name'],
+                         'lat': stations[i]['lat'], 'lon': stations[i]['lon']},
+                'to': {'code': codes[i + 1], 'name': stations[i + 1]['name'],
+                       'lat': stations[i + 1]['lat'], 'lon': stations[i + 1]['lon']},
+                'lengthKm': leg_min,
+                'snapOffsetM': [round(offs[i], 1), round(offs[i + 1], 1)],
+                'schemeCount': len(leg_schemes),
+                'schemes': leg_schemes,
+                # 非 all 模式下把选中的方案放在顶层方便取用
+                'geometry': leg_schemes[0]['geometry'],
+                'stations': leg_schemes[0]['stations'],
+            })
+
+        result = {
+            'ok': True,
+            'mode': 'all' if all_schemes else 'multi',
+            'stationCount': len(stations),
+            'stations': [{'code': c, 'name': s['name'],
+                          'lat': s['lat'], 'lon': s['lon']} for c, s in zip(codes, stations)],
+            'legCount': len(legs),
+            'totalKm': round(total_len, 2),
+            'legs': legs,
+            'elapsedMs': int((time.time() - t0) * 1000),
+        }
+        return result
+
     def plan_by_km(self, src, dst, target_km, ver=1):
         """指定里程规划：找一条总里程尽量接近 target_km 的线路。
 
@@ -1229,11 +1343,29 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == '/api/v3/stationRoute':
+            # 多站途径：stations=车站1,车站2[,车站3...]（首站起点、末站终点）
+            stations_raw = (qs.get('stations') or [None])[0]
+            same_line = (qs.get('same_line') or ['0'])[0] in ('1', 'true', 'yes')
+            all_mode = (qs.get('all') or ['0'])[0] in ('1', 'true', 'yes')
+            if stations_raw:
+                names = [x.strip() for x in re.split(r'[,，]', stations_raw) if x.strip()]
+                if len(names) < 2:
+                    return self._send(400, {'ok': False,
+                                            'error': 'stations 至少需要两个车站（起点和终点）',
+                                            'usage': '/api/v3/stationRoute?stations=广州南,长沙南,北京西'})
+                try:
+                    result = self.service.route_multi(names, all_schemes=all_mode,
+                                                      same_line=same_line)
+                except Exception as e:
+                    print('[error]', e)
+                    return self._send(500, {'ok': False, 'error': '内部错误: %s' % e})
+                return self._send(200 if result.get('ok') else result.get('code', 500), result)
+
             frm = (qs.get('from') or [None])[0]
             to = (qs.get('to') or [None])[0]
             if not frm or not to:
                 return self._send(400, {'ok': False, 'error': '缺少参数',
-                                        'usage': '/api/v3/stationRoute?from=IZQ&to=BXP'})
+                                        'usage': '/api/v3/stationRoute?from=IZQ&to=BXP 或 ?stations=广州南,北京西'})
             km_raw = (qs.get('km') or [None])[0]
             target_km = None
             if km_raw not in (None, ''):
@@ -1257,10 +1389,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {'ok': False,
                                             'error': 'ver 参数只能是 1（整段）或 2（微调）',
                                             'got': ver_raw})
-            # same_line=1 启用跨线惩罚（尽量同线）
-            same_line = (qs.get('same_line') or ['0'])[0] in ('1', 'true', 'yes')
-            # all=1 列出全方案（不含微调）
-            all_mode = (qs.get('all') or ['0'])[0] in ('1', 'true', 'yes')
             try:
                 result = self.service.route(frm, to, target_km, ver,
                                             same_line=same_line,

@@ -33,6 +33,12 @@ CASES = [
 ]
 
 # 同址异名车站剔除验证：(from, to, 应出现的站, 不应出现的站)
+# 多站途径：(stations 参数, 期望段数, 合理总里程区间 km)
+MULTI_CASES = [
+    ('广州南,长沙南,武汉,北京西', 3, (2000, 2300)),
+    ('北京西,郑州东,武汉', 2, (1000, 1300)),
+]
+
 SAME_SITE_CASES = [
     ('广州南', '北京西', '广州北站', '花都站'),
     ('广州南', '虎门', '庆盛站', '虎门北站'),
@@ -282,7 +288,57 @@ def main():
 
     print()
     print('=' * 70)
-    print('7. 数据断链车站（济宁）：吸附不再跑偏')
+    print('7. 多站途径 stations=')
+    print('=' * 70)
+    for stn, nleg, (lo, hi) in MULTI_CASES:
+        q = urllib.parse.urlencode({'stations': stn})
+        code, j, ms = get('/api/v3/stationRoute?' + q)
+        if not j.get('ok'):
+            check(False, '%s 失败: %s' % (stn, j.get('error')))
+            continue
+        names = stn.split(',')
+        check(code == 200, '%s HTTP 200' % stn)
+        check(j.get('mode') == 'multi', 'mode=multi')
+        check(j.get('legCount') == nleg, '段数 %d == %d' % (j.get('legCount', 0), nleg))
+        check(len(j.get('stations', [])) == nleg + 1, '站点数 %d' % len(j.get('stations', [])))
+        check(lo <= j['totalKm'] <= hi, '总里程 %.1f km 落在 [%d, %d]' % (j['totalKm'], lo, hi))
+        # 逐段校验首尾站点衔接
+        legs = j.get('legs') or []
+        check(len(legs) == nleg, 'legs 数 %d' % len(legs))
+        ok_chain = all(legs[i]['to']['code'] == legs[i + 1]['from']['code']
+                       for i in range(len(legs) - 1))
+        check(ok_chain, '各段首尾车站衔接正确')
+        check(all('geometry' in leg for leg in legs), '每段都有 geometry')
+        print('   %s: %.1f km, %d 段' % (stn, j['totalKm'], j['legCount']))
+
+    # 多站多方案 all=1
+    q = urllib.parse.urlencode({'stations': '广州南,武汉,北京西', 'all': 1})
+    code, j, ms = get('/api/v3/stationRoute?' + q)
+    if not j.get('ok'):
+        check(False, '多站 all=1 失败: %s' % j.get('error'))
+    else:
+        check(j.get('mode') == 'all', '多站 all=1 mode=all')
+        check(all(leg['schemeCount'] >= 1 for leg in j['legs']),
+              '每段至少一个方案')
+        check(all(len(leg['schemes']) == leg['schemeCount'] for leg in j['legs']),
+              'schemeCount 与实际方案数一致')
+        check(all(sc['lengthKm'] >= leg['lengthKm']
+                  for leg in j['legs'] for sc in leg['schemes']),
+              '各方案里程不小于该段最短里程')
+        print('   多站 all=1: %d 段, 方案数 %s' % (
+            j['legCount'], [leg['schemeCount'] for leg in j['legs']]))
+
+    # 只有一站 / 无效站
+    q = urllib.parse.urlencode({'stations': '广州南'})
+    code, j, ms = get('/api/v3/stationRoute?' + q)
+    check(code == 400, 'stations 只有一站返回 400')
+    q = urllib.parse.urlencode({'stations': '广州南,不存在的站'})
+    code, j, ms = get('/api/v3/stationRoute?' + q)
+    check(code == 404, 'stations 含无效站返回 404')
+
+    print()
+    print('=' * 70)
+    print('8. 数据断链车站（济宁）：吸附不再跑偏')
     print('=' * 70)
     q = urllib.parse.urlencode({'from': '洛阳', 'to': '济宁'})
     code, j, ms = get('/api/v3/stationRoute?' + q)
@@ -305,7 +361,7 @@ def main():
 
     print()
     print('=' * 70)
-    print('8. 跨线惩罚 same_line=1')
+    print('9. 跨线惩罚 same_line=1')
     print('=' * 70)
     base_sw = None
     sl_sw = None
@@ -330,7 +386,7 @@ def main():
 
     print()
     print('=' * 70)
-    print('9. 全方案模式 all=1')
+    print('10. 全方案模式 all=1')
     print('=' * 70)
     q = urllib.parse.urlencode({'from': '广州南', 'to': '上海虹桥', 'all': 1})
     code, j, ms = get('/api/v3/stationRoute?' + q)
@@ -358,7 +414,7 @@ def main():
 
     print()
     print('=' * 70)
-    print('10. 404 路由')
+    print('11. 404 路由')
     print('=' * 70)
     code, j, ms = get('/api/v3/notExist')
     check(code == 404, '未知路径返回 404')

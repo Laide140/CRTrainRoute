@@ -162,6 +162,10 @@
       <input id="to" type="text" placeholder="如：北京西" autocomplete="off">
       <div class="suggest" id="toSuggest"></div>
     </div>
+    <div class="field">
+      <label>途经站（可选，逗号分隔，按顺序经过）</label>
+      <input id="via" type="text" placeholder="如：长沙南, 武汉">
+    </div>
 
     <div class="field">
       <label>指定里程（可选，单位 km）</label>
@@ -382,7 +386,16 @@ async function doRoute() {
   showMsg('正在计算最短走行线路…');
 
   try {
-    let url = API_BASE + '/api/v3/stationRoute?from=' + encodeURIComponent(frm) + '&to=' + encodeURIComponent(to);
+    const viaRaw = ($('via') && $('via').value.trim()) || '';
+    let url;
+    if (viaRaw) {
+      // 多站途径：起点,途经...,终点
+      const stops = [frm].concat(viaRaw.split(/[,，]/).map(s => s.trim()).filter(x => x))
+        .concat([to]);
+      url = API_BASE + '/api/v3/stationRoute?stations=' + encodeURIComponent(stops.join(','));
+    } else {
+      url = API_BASE + '/api/v3/stationRoute?from=' + encodeURIComponent(frm) + '&to=' + encodeURIComponent(to);
+    }
     const kmVal = $('km').value.trim();
     if (kmVal) {
       const kmNum = Number(kmVal);
@@ -404,12 +417,99 @@ async function doRoute() {
       return;
     }
     hideMsg();
+    if (j.mode === 'all' && j.legs) { renderMulti(j); return; }
     if (j.mode === 'all') { renderSchemes(j); return; }
+    if (j.mode === 'multi') { renderMulti(j); return; }
     render(j);
   } catch (e) {
     showMsg('请求失败：' + e.message + '，请确认算路服务已在 8889 端口运行', true);
   } finally {
     btn.disabled = false; btn.textContent = '查询线路';
+  }
+}
+
+function renderMulti(j) {
+  // 多站途径结果：依次绘制各段线路，展示每段里程与方案
+  $('result').classList.add('show');
+  const sts = j.stations || [];
+  $('rFrom').textContent = sts[0] ? sts[0].name : '-';
+  $('rTo').textContent = sts.length ? sts[sts.length - 1].name : '-';
+  $('sKm').textContent = j.totalKm.toFixed(1);
+  $('sSt').textContent = j.legCount;
+  $('kmPlanBox').style.display = 'none';
+  $('warnBox').style.display = 'none';
+  $('warnBox').textContent = '';
+
+  // 清旧图层
+  if (polyline) { map.remove(polyline); polyline = null; }
+  if (startMarker) { map.remove(startMarker); startMarker = null; }
+  if (endMarker) { map.remove(endMarker); endMarker = null; }
+  stationMarkers.forEach(m => map.remove(m)); stationMarkers = [];
+  ferryLines.forEach(m => map.remove(m)); ferryLines = [];
+
+  const COLORS = ['#2f7ee0', '#18a058', '#d03050', '#d97706', '#7c3aed', '#0891b2'];
+  let allPts = [];
+  (j.legs || []).forEach((leg, i) => {
+    const pts = leg.geometry.coordinates.map(c => wgs84ToGcj02(c[0], c[1]));
+    allPts = allPts.concat(pts);
+    const pl = new AMap.Polyline({
+      path: pts, strokeColor: COLORS[i % COLORS.length],
+      strokeWeight: 4, strokeOpacity: 0.9, showDir: true, zIndex: 55
+    });
+    map.add(pl);
+    stationMarkers.push(pl);
+  });
+
+  // 站点标记
+  sts.forEach((s, i) => {
+    const color = i === 0 ? '#18a058' : (i === sts.length - 1 ? '#d03050' : '#d97706');
+    const marker = new AMap.Marker({
+      position: wgs84ToGcj02(s.lon, s.lat),
+      content: '<div style="width:12px;height:12px;border-radius:50%;background:' + color +
+               ';border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)"></div>',
+      offset: new AMap.Pixel(-8, -8), title: s.name, zIndex: 120,
+      label: { content: '<div style="background:#fff;padding:2px 6px;border-radius:4px;font-size:11px;' +
+                        'box-shadow:0 1px 3px rgba(0,0,0,.2);color:#333;white-space:nowrap">' +
+                        escapeHtml(s.name) + '</div>',
+               direction: 'top', offset: new AMap.Pixel(0, -6) }
+    });
+    map.add(marker);
+    stationMarkers.push(marker);
+  });
+
+  // 段落列表
+  const box = $('stationList');
+  box.innerHTML = '';
+  box.classList.remove('collapsed');
+  (j.legs || []).forEach((leg, i) => {
+    const d = document.createElement('div');
+    d.className = 'station-item';
+    const scCnt = leg.schemeCount || 1;
+    d.innerHTML = '<span class="nm">' + (i + 1) + '. ' + escapeHtml(leg.from.name) +
+      ' → ' + escapeHtml(leg.to.name) + '</span>' +
+      '<span class="km">' + leg.lengthKm.toFixed(1) + ' km' +
+      (scCnt > 1 ? ' · ' + scCnt + '方案' : '') + '</span>';
+    box.appendChild(d);
+  });
+  $('toggleSt').style.display = 'none';
+
+  // 视野适配
+  if (allPts.length) {
+    let minLng = 180, maxLng = -180, minLat = 90, maxLat = -90;
+    for (const pt of allPts) {
+      if (pt[0] < minLng) minLng = pt[0];
+      if (pt[0] > maxLng) maxLng = pt[0];
+      if (pt[1] < minLat) minLat = pt[1];
+      if (pt[1] > maxLat) maxLat = pt[1];
+    }
+    const cLng = (minLng + maxLng) / 2, cLat = (minLat + maxLat) / 2;
+    const vw = Math.max(window.innerWidth - 440, 360);
+    const vh = Math.max(window.innerHeight - 140, 260);
+    const cosLat = Math.cos(cLat * Math.PI / 180);
+    const zL = Math.log2(vw * 360 / ((maxLng - minLng) * 256));
+    const zT = Math.log2(vh * 360 * cosLat / ((maxLat - minLat) * 256));
+    let z = Math.max(3, Math.min(Math.floor(Math.min(zL, zT)), 15));
+    map.setZoomAndCenter(z, [cLng, cLat]);
   }
 }
 

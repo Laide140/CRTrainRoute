@@ -138,6 +138,38 @@ curl 'http://127.0.0.1:8889/api/v3/stationRoute?from=广州南&to=海口'
 
 目标里程**小于最短路**时直接返回最短路（`reached: false`）。
 
+### 多站途径（`stations=`）
+
+```bash
+# 起点,途经站1,途经站2,...,终点（中文站名或电报码均可，逗号分隔）
+curl 'http://127.0.0.1:8889/api/v3/stationRoute?stations=广州南,长沙南,武汉,北京西'
+
+# 多站 + 多方案
+curl 'http://127.0.0.1:8889/api/v3/stationRoute?stations=广州南,武汉,北京西&all=1'
+```
+
+响应（`mode: "multi"`）：
+
+```json
+{
+  "ok": true, "mode": "multi",
+  "stationCount": 4,
+  "legCount": 3,
+  "totalKm": 2110.5,
+  "legs": [
+    { "from": {"code": "IZQ", "name": "广州南站"},
+      "to":   {"code": "CWQ", "name": "长沙南站"},
+      "lengthKm": 621.7,
+      "schemeCount": 1,
+      "geometry": {"type": "LineString", "coordinates": []},
+      "stations": [] }
+  ]
+}
+```
+
+每段按顺序求最短路，`totalKm` 为各段最短里程之和。`all=1` 时每段带多个候选方案
+（`legs[i].schemes`），`schemeCount` 为该段方案数。
+
 ### 跨线惩罚（`same_line=1`）
 
 默认的最短路只追求里程最短，可能频繁换线（广州南→上海虹桥要走 **15 条**线路）。
